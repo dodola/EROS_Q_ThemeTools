@@ -1,0 +1,16 @@
+%X(menu.bmp)
+%Fl(2,ClassicBlue-Data14.fnt)
+%xl(T,transport.bmp,0,0,5)
+%V(15,8,38,14,2)%Vf(172735)
+%?cc<%cH:%cM|>
+%V(59,8,30,14,2)%Vf(80382B)
+%?mh<LOCK|>
+%V(89,4,142,22,1)%Vf(172735)
+%s%ac%?Lt<%Lt|Rockbox>
+%V(238,10,12,10,2)%Vf(1959AD)
+%?mp<|%xd(Ta)|%xd(Tb)|%xd(Tc)|%xd(Td)|%xd(Te)>
+%V(254,8,28,14,2)%Vf(172735)
+%ar%bl%%
+%V(288,12,17,7,2)%Vf(327841)
+%bl(0,0,17,7,noborder)
+%Vi(-,1,35,318,198,1)

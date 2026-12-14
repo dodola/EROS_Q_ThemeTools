@@ -1,0 +1,15 @@
+%X(menu.bmp)
+%Fl(2,Magnetar-Data14.fnt)
+%V(135,10,57,14,2)%Vf(FFC39F)
+%ar%?mh<LOCK|>
+%V(204,10,43,14,2)%Vf(ACBAD8)
+%ac%?cc<%cH:%cM|>
+%V(277,10,37,14,2)%Vf(78F5E0)
+%ar%?bp<+|>%bl%%
+%V(16,42,288,16,1)%Vf(A89AFF)
+%s%?Lt<%Lt|Rockbox>
+%Vi(-,14,69,292,134,1)
+%V(16,219,44,14,2)%Vf(78F5E0)
+%?mp<STOP|PLAY|PAUSE|SEEK|SEEK>
+%V(67,218,237,16,1)%Vf(ACBAD8)
+%s%?mp<|%?it<%it|%fn>|%?it<%it|%fn>|%fn|%fn>

@@ -1,0 +1,32 @@
+#!/bin/sh
+
+########################################################
+# power on bluetooth module & startup bluetooth procs
+########################################################
+mkdir -p /tmp/dbus
+mkdir -p /var/lib/dbus
+dbus-uuidgen > /var/lib/dbus/machine-id
+dbus-daemon --config-file=/etc/dbus-1/system.conf
+
+bccmd -t bcsp -d /dev/ttyS0 -b 115200 psload -r /etc/csr8811.psr
+
+hciattach -s 115200 ttyS0 any 3000000
+sleep 1
+
+hciconfig hci0 up
+bccmd -t hci builddef w 1
+sleep 1
+
+bluetoothd
+
+hciconfig hci0 reset
+sleep 1
+
+bt-agent &
+bt-monitor &
+bt-media &
+
+########################################################
+# reinit bluetooth end
+########################################################
+

@@ -1,0 +1,15 @@
+NightTape-UI20 adapts UnifontExMono from Rockbox 4.0,
+fonts/16-GNU-Unifont.bdf, with four extra pixels of line spacing.
+Copyright (c) 1998-2023 Roman Czyborra, Paul Hardy, Qianqian Fang,
+Andrew Miller, Johnnie Weaver, David Corbett, Nils Moskopp,
+Rebecca Bettencourt, Minseo Lee, stgiga, et al.
+
+NightTape-Data14 is the printable ASCII subset of Terminus from
+Rockbox 4.0, fonts/14-Terminus.bdf.
+Copyright (c) 2010 Dimitar Toshkov Zhekov.
+
+Both fonts are distributed under the SIL Open Font License, Version 1.1.
+See the Terminus section of Night-Tape-Font-Licenses.txt for the license text.
+
+https://github.com/Rockbox/rockbox/tree/v4.0-final/fonts
+https://stgiga.github.io/UnifontEX/

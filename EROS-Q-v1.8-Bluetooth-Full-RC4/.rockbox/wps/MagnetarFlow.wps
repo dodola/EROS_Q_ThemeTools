@@ -1,0 +1,36 @@
+%wd
+%X(playback.bmp)
+%Fl(2,Magnetar-Data14.fnt)
+%xl(field,field.bmp,0,0)
+%?C<%Vd(cover)|%Vd(field)>
+%V(135,10,57,14,2)%Vf(FFC39F)
+%ar%?mh<LOCK|>
+%V(204,10,43,14,2)%Vf(AAB7CC)
+%ac%?cc<%cH:%cM|>
+%V(277,10,37,14,2)%Vf(84DFFF)
+%ar%?bp<+|>%bl%%
+%Vl(cover,16,52,104,104,-)
+%Cl(0,0,104,104,c,c)
+%Cd
+%Vl(field,16,52,104,104,-)
+%xd(field)
+%V(137,53,167,14,2)%Vf(84DFFF)
+%pp / %pe
+%V(137,75,167,16,1)%Vf(F0F3F8)
+%s%?it<%it|%fn>
+%V(137,99,167,16,1)%Vf(AAB7CC)
+%s%?ia<%ia|%?iA<%iA|>>
+%V(137,121,167,16,1)%Vf(B8A9FF)
+%s%?id<%id|>
+%V(137,144,167,14,2)%Vf(AAB7CC)
+%fc  %?fk<%fk kHz|>
+%V(16,186,288,5,2)%Vf(84DFFF)
+%pb(0,0,288,5,noborder)
+%V(16,198,288,14,2)%Vf(F0F3F8)
+%al%pc%ar%pt
+%V(16,223,94,14,2)%Vf(84DFFF)
+%?mp<STOP|PLAY|PAUSE|SEEK +|SEEK ->
+%V(110,223,104,14,2)%Vf(B8A9FF)
+%ac%?ps<MIX|>%?mm<| LOOP| ONE| MIX| A/B>
+%V(224,223,80,14,2)%Vf(AAB7CC)
+%ar%pv dB

@@ -1,0 +1,22 @@
+#!/bin/sh
+#
+# Start mdev....
+#
+
+case "$1" in
+  start)
+	echo "Starting bluetooth..."
+    /usr/bin/bt_init &
+	;;
+  stop)
+	echo "Stoping bluetooth..."
+    /usr/bin/bt_done
+	;;
+  restart|reload)
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+esac
+
+exit $?

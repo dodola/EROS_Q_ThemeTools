@@ -1,0 +1,39 @@
+#!/bin/sh
+#
+# Start logging
+#
+
+ubi1_0="/dev/ubi1_0"
+data="/data"
+
+case "$1" in
+  start)
+	echo "Starting $0 : begin "
+
+    if [ ! -c "$ubi1_0" ]
+    then
+	    /usr/sbin/ubimkvol /dev/ubi1 -m -N data_vol
+    fi
+
+    if [ ! -d "$data" ]
+    then
+	    /bin/mkdir "$data"
+    fi
+
+    /bin/mount -t ubifs ubi1_0 /data
+
+    cat /proc/mounts  |grep ubi0
+	echo "Starting $0 : end "
+	;;
+  stop)
+	echo -n "Stopping $0 : "
+	echo "OK"
+	;;
+  restart|reload)
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+esac
+
+exit $?

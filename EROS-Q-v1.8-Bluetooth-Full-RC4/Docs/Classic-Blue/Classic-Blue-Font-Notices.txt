@@ -1,0 +1,15 @@
+ClassicBlue-Menu22 adapts the UnifontExMono source in Rockbox 4.0,
+fonts/16-GNU-Unifont.bdf. Its line height includes six pixels of padding.
+Copyright (c) 1998-2023 Roman Czyborra, Paul Hardy, Qianqian Fang,
+Andrew Miller, Johnnie Weaver, David Corbett, Nils Moskopp,
+Rebecca Bettencourt, Minseo Lee, stgiga, et al.
+
+ClassicBlue-Data14 is the printable ASCII subset of the Terminus font in
+Rockbox 4.0, fonts/14-Terminus.bdf.
+Copyright (c) 2010 Dimitar Toshkov Zhekov.
+
+Both fonts are distributed under the SIL Open Font License, Version 1.1.
+The license text is included in Classic-Blue-Font-Licenses.txt under Terminus.
+
+https://github.com/Rockbox/rockbox/tree/v4.0-final/fonts
+https://stgiga.github.io/UnifontEX/

@@ -1,0 +1,61 @@
+#!/bin/sh
+
+# turn on dbus-daemon service
+mkdir -p /tmp/dbus
+mkdir -p /var/lib/dbus
+dbus-uuidgen > /var/lib/dbus/machine-id
+dbus-daemon --config-file=/etc/dbus-1/system.conf
+
+# bluetooth power on
+echo 1 > /sys/class/rfkill/rfkill0/state
+
+date
+#modify the bt address
+bt_addr_usr=`sa_config bt_addr | awk 'BEGIN{}{split ($0, date, ":");print "'00'" date[4], date[5]date[6], "'00'" date[3], date[1]date[2]}END{}'`
+cat /etc/csr8811.psr | grep "&0001 = $bt_addr_usr"
+if [ $? -ne 0 ]
+then
+sed -i "s/\(^&0001 = \)\(.*\)/\1$bt_addr_usr/g" /etc/csr8811.psr
+fi
+
+if [ -f /usr/resource/bt_name ]
+then
+bt_name_usr=`sa_config bt_csr_name`
+cat /etc/csr8811.psr | grep "&0108 = $bt_name_usr"
+if [ $? -ne 0 ]
+then
+sed -i "s/\(^&0108 = \)\(.*\)/\1$bt_name_usr/g" /etc/csr8811.psr
+fi
+fi
+
+bccmd -t bcsp -d /dev/ttyS0 -b 115200 psload -r /etc/csr8811.psr
+# BCSP@921600HZ
+# hciattach -s 115200 ttyS0 bcsp 921600
+# H4@3000000HZ
+hciattach -s 115200 ttyS0 any 3000000
+
+#sleep 10
+
+hciconfig hci0 up
+bccmd -t hci builddef w 1
+#sleep 1
+
+# turn on bluetooth service
+bluetoothd
+
+hciconfig hci0 reset
+sleep 1
+
+# open scan and be-scan func
+#hciconfig hci0 piscan up
+
+# reponse connection request automatic
+#agent --adapter hci0 0000 &
+bt-agent &
+bt-monitor &
+bt-media &
+bt-adapter --set "Powered" "Off"
+
+#set the bluetooth init ok flag
+mkdir -p /tmp
+echo   > /tmp/bt_init_ok

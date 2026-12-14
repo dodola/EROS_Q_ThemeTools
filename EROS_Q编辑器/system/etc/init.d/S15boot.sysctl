@@ -1,0 +1,31 @@
+#!/bin/sh
+#
+# Start system control
+#
+
+
+SYS_CTL_CFG="/etc/sysctl.conf"
+
+case "$1" in
+  start)
+	echo "Starting $0 : begin "
+
+    if [ -f "$SYS_CTL_CFG" ]
+    then
+	    /sbin/sysctl -e -p $SYS_CTL_CFG
+    fi
+
+	echo "Starting $0 : end "
+	;;
+  stop)
+	echo -n "Stopping $0 : "
+	echo "OK"
+	;;
+  restart|reload)
+	;;
+  *)
+	echo "Usage: $0 {start|stop|restart}"
+	exit 1
+esac
+
+exit $?

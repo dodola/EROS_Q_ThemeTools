@@ -1,0 +1,20 @@
+#!/bin/sh
+
+conf=/etc/bluetooth/audio.conf
+
+case "$1" in
+  on)
+    cat $conf | grep APTXSources > /dev/null
+    if [ $? -ne 0 ]
+    then
+    sed '/MPEG12Sources=/a\APTXSources=1' -i $conf
+    else
+    sed -i "s/\(^APTXSources=\)\(.*\)/\11/g" $conf
+    fi
+	;;
+  off)
+    sed -i "s/\(^APTXSources=\)\(.*\)/\10/g" $conf
+	;;
+esac
+
+exit $?

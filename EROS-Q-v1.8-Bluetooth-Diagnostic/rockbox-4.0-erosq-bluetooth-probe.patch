@@ -1,0 +1,445 @@
+--- a/apps/debug_menu.c
++++ b/apps/debug_menu.c
+@@ -126,6 +126,10 @@
+ 
+ #if defined(HAVE_DEVICEDATA)// && !defined(SIMULATOR)
+ #include "devicedata.h"
++#endif
++
++#if defined(EROS_QN) && !defined(SIMULATOR)
++#include "erosq-bt-debug.h"
+ #endif
+ 
+ #if defined(HAVE_BOOTDATA) && !defined(SIMULATOR)
+@@ -2829,6 +2833,9 @@
+ 
+ #if defined(HAVE_DEVICEDATA)// && !defined(SIMULATOR)
+         {"Device data", dbg_device_data },
++#if defined(EROS_QN) && !defined(SIMULATOR)
++        { "EROS Q Bluetooth probe", dbg_erosq_bt_probe },
++#endif
+ #endif
+ 
+ #if defined(IPOD_6G) && !defined(SIMULATOR)
+--- /dev/null
++++ b/apps/erosq-bt-debug.h
+@@ -0,0 +1,192 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "gpio-x1000.h"
++#include "x1000/cpm.h"
++#include "x1000/uart.h"
++#include "erosq-bt-probe.h"
++
++#define BT_UART 0
++#define BT_UART_RX GPIO_PC(10)
++#define BT_UART_TX GPIO_PC(11)
++#define BT_CLOCK GPIO_PB(26)
++
++static unsigned bt_get_pin_function(unsigned gpio)
++{
++    const unsigned port = GPION_PORT(gpio);
++    const unsigned pin = GPION_MASK(gpio);
++    unsigned function = 0;
++    if (REG_GPIO_INT(port) & pin)
++        function |= GPIO_F_INT;
++    if (REG_GPIO_MSK(port) & pin)
++        function |= GPIO_F_MASK;
++    if (REG_GPIO_PAT1(port) & pin)
++        function |= GPIO_F_PAT1;
++    if (REG_GPIO_PAT0(port) & pin)
++        function |= GPIO_F_PAT0;
++    if (REG_GPIO_PULL(port) & pin)
++        function |= GPIO_F_PULL;
++    return function;
++}
++
++static void bt_uart_start(void)
++{
++    jz_writef(CPM_CLKGR, UART0(0));
++    jz_write(UART_ULCR(BT_UART), 0);
++    jz_write(UART_UIER(BT_UART), 0);
++    jz_write(UART_UFCR(BT_UART), 0);
++    jz_write(UART_UMCR(BT_UART), 0);
++    jz_write(UART_ISR(BT_UART), 0);
++
++    /* BCSP uses 115200 baud, 8 data bits, even parity and one stop bit. */
++    const unsigned line = BM_UART_ULCR_PARM | BM_UART_ULCR_PARE | 3;
++    jz_write(UART_ULCR(BT_UART), line | BM_UART_ULCR_DLAB);
++    jz_write(UART_UDLHR(BT_UART), 0);
++    jz_write(UART_UDLLR(BT_UART), 13);
++    jz_write(UART_UMR(BT_UART), 16);
++    jz_write(UART_UACR(BT_UART), 0);
++    jz_write(UART_ULCR(BT_UART), line);
++    jz_overwritef(UART_UFCR(BT_UART), UME(1), TFRT(1), RFRT(1), FME(1));
++    gpioz_configure(GPIO_C, GPION_MASK(BT_UART_RX) | GPION_MASK(BT_UART_TX),
++                    GPIOF_DEVICE(0));
++}
++
++static bool bt_uart_put(uint8_t byte, long deadline)
++{
++    while (!(jz_read(UART_ULSR(BT_UART)) & BM_UART_ULSR_TDRQ))
++    {
++        if (!TIME_BEFORE(current_tick, deadline))
++            return false;
++        yield();
++    }
++    jz_write(UART_UTHR(BT_UART), byte);
++    return true;
++}
++
++static bool bt_uart_put_escaped(uint8_t byte, long deadline)
++{
++    if (byte == BCSP_DELIMITER || byte == BCSP_ESCAPE)
++        return bt_uart_put(BCSP_ESCAPE, deadline) &&
++               bt_uart_put(byte == BCSP_DELIMITER ? 0xdc : 0xdd, deadline);
++    return bt_uart_put(byte, deadline);
++}
++
++static void bt_send_frame(unsigned flags, unsigned channel,
++                          const uint8_t *payload, unsigned length)
++{
++    uint8_t header[4];
++    long deadline = current_tick + HZ / 10;
++    bcsp_make_header(header, flags, channel, length);
++    if (!bt_uart_put(BCSP_DELIMITER, deadline))
++        return;
++    for (unsigned i = 0; i < sizeof(header); ++i)
++        if (!bt_uart_put_escaped(header[i], deadline))
++            return;
++    for (unsigned i = 0; i < length; ++i)
++        if (!bt_uart_put_escaped(payload[i], deadline))
++            return;
++    bt_uart_put(BCSP_DELIMITER, deadline);
++}
++
++static bool dbg_erosq_bt_probe(void)
++{
++    struct simplelist_info info;
++    simplelist_info_init(&info, "EROS Q Bluetooth probe", 0, NULL);
++    simplelist_reset_lines();
++    unsigned hw = device_data.hw_rev;
++    simplelist_addline("Board: HW%u", hw);
++    if (hw != 1 && hw != 2)
++    {
++        simplelist_setline("Unsupported board");
++        return simplelist_show_list(&info);
++    }
++
++    const unsigned gate = jz_readf(CPM_CLKGR, UART0);
++    const int power = gpio_get_level(GPIO_BT_PWR);
++    const int enable = gpio_get_level(GPIO_BT_REG_ON_HW1);
++    const unsigned rx_function = bt_get_pin_function(BT_UART_RX);
++    const unsigned tx_function = bt_get_pin_function(BT_UART_TX);
++    const unsigned clock_function = bt_get_pin_function(BT_CLOCK);
++    struct bt_probe probe;
++    struct bcsp_receiver rx;
++    memset(&probe, 0, sizeof(probe));
++    memset(&rx, 0, sizeof(rx));
++    unsigned bytes = 0, frames = 0, errors = 0;
++
++    splash(0, "Reading Bluetooth chip...");
++    bt_uart_start();
++    gpio_set_level(GPIO_BT_PWR, 1);
++    sleep(HZ / 50);
++    gpio_set_level(GPIO_BT_REG_ON_HW1, 0);
++    sleep(HZ / 50);
++    gpio_set_level(GPIO_BT_REG_ON_HW1, 1);
++    /* The stock v1.8 rfkill driver routes its 32 kHz clock to PB26. */
++    gpio_set_function(BT_CLOCK, GPIOF_DEVICE(0));
++
++    long resend = current_tick;
++    long deadline = current_tick + 3 * HZ;
++    while (probe.stage != BT_PROBE_DONE && TIME_BEFORE(current_tick, deadline))
++    {
++        if (!TIME_BEFORE(current_tick, resend))
++        {
++            bt_probe_send(&probe, bt_send_frame);
++            resend = current_tick + HZ / 5;
++        }
++
++        /* Limit each burst so malformed streams cannot prevent timeouts. */
++        for (unsigned i = 0; i < 64; ++i)
++        {
++            unsigned status = jz_read(UART_ULSR(BT_UART));
++            errors |= status & (BM_UART_ULSR_FIFOE | BM_UART_ULSR_BI |
++                                BM_UART_ULSR_FMER | BM_UART_ULSR_PARER |
++                                BM_UART_ULSR_OVER);
++            if (!(status & BM_UART_ULSR_DRY))
++                break;
++
++            ++bytes;
++            if (!bcsp_receive(&rx, jz_read(UART_URBR(BT_UART))))
++                continue;
++
++            ++frames;
++            enum bt_probe_stage previous = probe.stage;
++            bt_probe_handle(&probe, rx.data, bt_send_frame);
++            if (probe.stage != previous)
++            {
++                resend = current_tick;
++                deadline = current_tick + 3 * HZ;
++                break;
++            }
++        }
++        sleep(1);
++    }
++
++    long drain = current_tick + HZ / 10;
++    while (!(jz_read(UART_ULSR(BT_UART)) & BM_UART_ULSR_TEMP) &&
++           TIME_BEFORE(current_tick, drain))
++        yield();
++    jz_write(UART_UFCR(BT_UART), 0);
++    gpio_set_function(BT_UART_RX, rx_function);
++    gpio_set_function(BT_UART_TX, tx_function);
++    gpio_set_function(BT_CLOCK, clock_function);
++    gpio_set_level(GPIO_BT_REG_ON_HW1, enable);
++    gpio_set_level(GPIO_BT_PWR, power);
++    jz_writef(CPM_CLKGR, UART0(gate));
++
++    static const char *const stage_result[] = {
++        "No SYNC reply", "No CONF reply", "No HCI reply", "HCI reply received"
++    };
++    simplelist_setline(stage_result[probe.stage]);
++    simplelist_addline("RX bytes: %u, frames: %u", bytes, frames);
++    simplelist_addline("UART errors: %02X", errors);
++    if (probe.stage == BT_PROBE_DONE)
++    {
++        simplelist_addline("HCI status: %02X", probe.version.status);
++        if (!probe.version.status)
++        {
++            simplelist_addline("Manufacturer: %04X", probe.version.manufacturer);
++            simplelist_addline("HCI: %02X, rev: %04X", probe.version.hci,
++                               probe.version.revision);
++            simplelist_addline("LMP: %02X, sub: %04X", probe.version.lmp,
++                               probe.version.subversion);
++        }
++    }
++    return simplelist_show_list(&info);
++}
+--- /dev/null
++++ b/apps/erosq-bt-probe.h
+@@ -0,0 +1,224 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include <stdint.h>
++#include <stdbool.h>
++#include <string.h>
++
++#define BCSP_DELIMITER 0xc0
++#define BCSP_ESCAPE 0xdb
++#define BCSP_CRC 0x40
++#define BCSP_RELIABLE 0x80
++#define BCSP_LINK 1
++#define BCSP_HCI 5
++
++static const uint8_t bcsp_sync[] = { 0xda, 0xdc, 0xed, 0xed };
++static const uint8_t bcsp_sync_response[] = { 0xac, 0xaf, 0xef, 0xee };
++static const uint8_t bcsp_config[] = { 0xad, 0xef, 0xac, 0xed };
++static const uint8_t bcsp_config_response[] = { 0xde, 0xad, 0xd0, 0xd0 };
++static const uint8_t bt_read_version[] = { 0x01, 0x10, 0x00 };
++
++struct bcsp_receiver
++{
++    /* Four header bytes, an HCI event of up to 257 bytes, two CRC bytes. */
++    uint8_t data[4 + 257 + 2];
++    unsigned size;
++    bool started;
++    bool escaped;
++};
++
++struct bt_version
++{
++    unsigned status;
++    unsigned hci;
++    unsigned revision;
++    unsigned lmp;
++    unsigned manufacturer;
++    unsigned subversion;
++};
++
++enum bt_probe_stage
++{
++    BT_PROBE_SYNC,
++    BT_PROBE_CONFIG,
++    BT_PROBE_VERSION,
++    BT_PROBE_DONE,
++};
++
++struct bt_probe
++{
++    enum bt_probe_stage stage;
++    unsigned rx_sequence;
++    bool command_acked;
++    struct bt_version version;
++};
++
++typedef void (*bcsp_sender)(unsigned flags, unsigned channel,
++                            const uint8_t *payload, unsigned length);
++
++static uint16_t bcsp_crc(const uint8_t *data, unsigned length)
++{
++    uint16_t crc = 0xffff;
++    for (unsigned i = 0; i < length; ++i)
++    {
++        crc ^= data[i];
++        for (unsigned bit = 0; bit < 8; ++bit)
++            crc = (crc >> 1) ^ ((crc & 1) ? 0x8408 : 0);
++    }
++
++    uint16_t reversed = 0;
++    for (unsigned bit = 0; bit < 16; ++bit)
++    {
++        reversed = (reversed << 1) | (crc & 1);
++        crc >>= 1;
++    }
++    return reversed;
++}
++
++static unsigned bcsp_receive(struct bcsp_receiver *rx, uint8_t byte)
++{
++    if (byte == BCSP_DELIMITER)
++    {
++        unsigned size = rx->started && !rx->escaped ? rx->size : 0;
++        rx->size = 0;
++        rx->started = true;
++        rx->escaped = false;
++        if (size < 4)
++            return 0;
++
++        const uint8_t *data = rx->data;
++        unsigned length = (data[1] >> 4) | ((unsigned)data[2] << 4);
++        bool has_crc = data[0] & BCSP_CRC;
++        if ((uint8_t)(data[0] + data[1] + data[2] + data[3]) != 0xff ||
++            size != 4 + length + (has_crc ? 2u : 0u))
++            return 0;
++
++        if (has_crc)
++        {
++            unsigned expected = ((unsigned)data[size - 2] << 8) | data[size - 1];
++            if (bcsp_crc(data, size - 2) != expected)
++                return 0;
++        }
++        return size;
++    }
++
++    if (!rx->started)
++        return 0;
++
++    if (rx->escaped)
++    {
++        rx->escaped = false;
++        if (byte == 0xdc)
++            byte = BCSP_DELIMITER;
++        else if (byte == 0xdd)
++            byte = BCSP_ESCAPE;
++        else
++        {
++            rx->started = false;
++            return 0;
++        }
++    }
++    else if (byte == BCSP_ESCAPE)
++    {
++        rx->escaped = true;
++        return 0;
++    }
++
++    if (rx->size < sizeof(rx->data))
++        rx->data[rx->size++] = byte;
++    else
++        rx->started = false;
++    return 0;
++}
++
++static void bcsp_make_header(uint8_t *header, unsigned flags, unsigned channel,
++                             unsigned length)
++{
++    header[0] = flags;
++    header[1] = (length << 4) | channel;
++    header[2] = length >> 4;
++    header[3] = ~(header[0] + header[1] + header[2]);
++}
++
++static unsigned bt_get_le16(const uint8_t *data)
++{
++    return data[0] | ((unsigned)data[1] << 8);
++}
++
++static bool bt_get_version(struct bt_version *version, const uint8_t *data,
++                           unsigned length)
++{
++    if (length < 6 || data[0] != 0x0e || data[1] != length - 2 ||
++        bt_get_le16(data + 3) != 0x1001)
++        return false;
++
++    version->status = data[5];
++    if (version->status)
++        return true;
++    if (length != 14)
++        return false;
++
++    version->hci = data[6];
++    version->revision = bt_get_le16(data + 7);
++    version->lmp = data[9];
++    version->manufacturer = bt_get_le16(data + 10);
++    version->subversion = bt_get_le16(data + 12);
++    return true;
++}
++
++static void bt_probe_send(struct bt_probe *probe, bcsp_sender send)
++{
++    switch (probe->stage)
++    {
++        case BT_PROBE_SYNC:
++            send(0, BCSP_LINK, bcsp_sync, sizeof(bcsp_sync));
++            break;
++        case BT_PROBE_CONFIG:
++            send(0, BCSP_LINK, bcsp_config, sizeof(bcsp_config));
++            break;
++        case BT_PROBE_VERSION:
++            if (!probe->command_acked)
++                send(BCSP_RELIABLE | (probe->rx_sequence << 3), BCSP_HCI,
++                     bt_read_version, sizeof(bt_read_version));
++            break;
++        case BT_PROBE_DONE:
++            break;
++    }
++}
++
++static void bt_probe_handle(struct bt_probe *probe, const uint8_t *frame,
++                            bcsp_sender send)
++{
++    unsigned flags = frame[0];
++    unsigned channel = frame[1] & 0x0f;
++    unsigned length = (frame[1] >> 4) | ((unsigned)frame[2] << 4);
++    const uint8_t *payload = frame + 4;
++
++    if (channel == BCSP_LINK && length == 4)
++    {
++        if (!memcmp(payload, bcsp_sync, 4))
++            send(0, BCSP_LINK, bcsp_sync_response, sizeof(bcsp_sync_response));
++        else if (probe->stage == BT_PROBE_SYNC && !memcmp(payload, bcsp_sync_response, 4))
++            probe->stage = BT_PROBE_CONFIG;
++        else if (probe->stage >= BT_PROBE_CONFIG && !memcmp(payload, bcsp_config, 4))
++            send(0, BCSP_LINK, bcsp_config_response, sizeof(bcsp_config_response));
++        else if (probe->stage == BT_PROBE_CONFIG && !memcmp(payload, bcsp_config_response, 4))
++            probe->stage = BT_PROBE_VERSION;
++        return;
++    }
++
++    if (probe->stage != BT_PROBE_VERSION)
++        return;
++
++    if (((flags >> 3) & 7) == 1)
++        probe->command_acked = true;
++
++    if (flags & BCSP_RELIABLE)
++    {
++        bool in_order = (flags & 7) == probe->rx_sequence;
++        if (in_order)
++            probe->rx_sequence = (probe->rx_sequence + 1) & 7;
++        send(probe->rx_sequence << 3, 0, NULL, 0);
++        if (in_order && channel == BCSP_HCI &&
++            bt_get_version(&probe->version, payload, length))
++            probe->stage = BT_PROBE_DONE;
++    }
++}

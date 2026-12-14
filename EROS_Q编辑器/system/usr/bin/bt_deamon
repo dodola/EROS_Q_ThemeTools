@@ -1,0 +1,9 @@
+#!/bin/sh
+
+ps -fe|grep bluetoothd |grep -v grep
+if [ $? -ne 0 ]
+then
+bluetoothd
+else
+echo "runing....."
+fi

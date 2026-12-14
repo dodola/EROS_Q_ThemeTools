@@ -1,0 +1,4 @@
+# Private SSH host keys from the extracted firmware.
+/EROS_Q编辑器/system/etc/ssh/ssh_host_rsa_key
+/EROS_Q编辑器/system/etc/ssh/ssh_host_ecdsa_key
+/EROS_Q编辑器/system/etc/ssh/ssh_host_ed25519_key

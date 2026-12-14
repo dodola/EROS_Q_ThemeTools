@@ -1,0 +1,858 @@
+--- a/apps/debug_menu.c
++++ b/apps/debug_menu.c
+@@ -126,6 +126,10 @@
+ 
+ #if defined(HAVE_DEVICEDATA)// && !defined(SIMULATOR)
+ #include "devicedata.h"
++#endif
++
++#if defined(EROS_QN) && !defined(SIMULATOR)
++#include "erosq-bt-debug.h"
+ #endif
+ 
+ #if defined(HAVE_BOOTDATA) && !defined(SIMULATOR)
+@@ -2829,6 +2833,11 @@
+ 
+ #if defined(HAVE_DEVICEDATA)// && !defined(SIMULATOR)
+         {"Device data", dbg_device_data },
++#if defined(EROS_QN) && !defined(SIMULATOR)
++        { "EROS Q Bluetooth probe", dbg_erosq_bt_probe },
++        { "EROS Q Bluetooth scan", dbg_erosq_bt_scan },
++        { "EROS Q Bluetooth RF scan", dbg_erosq_bt_rf_scan },
++#endif
+ #endif
+ 
+ #if defined(IPOD_6G) && !defined(SIMULATOR)
+--- /dev/null
++++ b/apps/erosq-bt-debug.h
+@@ -0,0 +1,286 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "gpio-x1000.h"
++#include "x1000/cpm.h"
++#include "x1000/uart.h"
++#include "erosq-bt-probe.h"
++
++#define BT_UART 0
++#define BT_UART_RX GPIO_PC(10)
++#define BT_UART_TX GPIO_PC(11)
++#define BT_CLOCK GPIO_PB(26)
++
++static unsigned bt_get_pin_function(unsigned gpio)
++{
++    const unsigned port = GPION_PORT(gpio);
++    const unsigned pin = GPION_MASK(gpio);
++    unsigned function = 0;
++    if (REG_GPIO_INT(port) & pin)
++        function |= GPIO_F_INT;
++    if (REG_GPIO_MSK(port) & pin)
++        function |= GPIO_F_MASK;
++    if (REG_GPIO_PAT1(port) & pin)
++        function |= GPIO_F_PAT1;
++    if (REG_GPIO_PAT0(port) & pin)
++        function |= GPIO_F_PAT0;
++    if (REG_GPIO_PULL(port) & pin)
++        function |= GPIO_F_PULL;
++    return function;
++}
++
++static void bt_uart_start(void)
++{
++    jz_writef(CPM_CLKGR, UART0(0));
++    jz_write(UART_ULCR(BT_UART), 0);
++    jz_write(UART_UIER(BT_UART), 0);
++    jz_write(UART_UFCR(BT_UART), 0);
++    jz_write(UART_UMCR(BT_UART), 0);
++    jz_write(UART_ISR(BT_UART), 0);
++
++    /* BCSP uses 115200 baud, 8 data bits, even parity and one stop bit. */
++    const unsigned line = BM_UART_ULCR_PARM | BM_UART_ULCR_PARE | 3;
++    jz_write(UART_ULCR(BT_UART), line | BM_UART_ULCR_DLAB);
++    jz_write(UART_UDLHR(BT_UART), 0);
++    jz_write(UART_UDLLR(BT_UART), 13);
++    jz_write(UART_UMR(BT_UART), 16);
++    jz_write(UART_UACR(BT_UART), 0);
++    jz_write(UART_ULCR(BT_UART), line);
++    jz_overwritef(UART_UFCR(BT_UART), UME(1), TFRT(1), RFRT(1), FME(1));
++    gpioz_configure(GPIO_C, GPION_MASK(BT_UART_RX) | GPION_MASK(BT_UART_TX),
++                    GPIOF_DEVICE(0));
++}
++
++static bool bt_uart_put(uint8_t byte, long deadline)
++{
++    while (!(jz_read(UART_ULSR(BT_UART)) & BM_UART_ULSR_TDRQ))
++    {
++        if (!TIME_BEFORE(current_tick, deadline))
++            return false;
++        yield();
++    }
++    jz_write(UART_UTHR(BT_UART), byte);
++    return true;
++}
++
++static bool bt_uart_put_escaped(uint8_t byte, long deadline)
++{
++    if (byte == BCSP_DELIMITER || byte == BCSP_ESCAPE)
++        return bt_uart_put(BCSP_ESCAPE, deadline) &&
++               bt_uart_put(byte == BCSP_DELIMITER ? 0xdc : 0xdd, deadline);
++    return bt_uart_put(byte, deadline);
++}
++
++static void bt_send_frame(unsigned flags, unsigned channel,
++                          const uint8_t *payload, unsigned length)
++{
++    uint8_t frame[4 + CSR_COMMAND_MAX + 2];
++    if (length > CSR_COMMAND_MAX)
++        return;
++
++    bcsp_make_header(frame, flags, channel, length);
++    if (length)
++        memcpy(frame + 4, payload, length);
++    length += 4;
++    if (flags & BCSP_CRC)
++    {
++        uint16_t crc = bcsp_crc(frame, length);
++        frame[length++] = crc >> 8;
++        frame[length++] = crc;
++    }
++
++    long deadline = current_tick + HZ / 10;
++    if (!bt_uart_put(BCSP_DELIMITER, deadline))
++        return;
++    for (unsigned i = 0; i < length; ++i)
++        if (!bt_uart_put_escaped(frame[i], deadline))
++            return;
++    bt_uart_put(BCSP_DELIMITER, deadline);
++}
++
++static bool erosq_bt_diagnostic(enum bt_probe_mode mode)
++{
++    struct simplelist_info info;
++    const bool scan = mode != BT_MODE_VERSION;
++    const bool rf_scan = mode == BT_MODE_RF_SCAN;
++    char *title = rf_scan ? "EROS Q Bluetooth RF scan" :
++        (scan ? "EROS Q Bluetooth scan" : "EROS Q Bluetooth probe");
++    simplelist_info_init(&info, title, 0, NULL);
++    simplelist_reset_lines();
++    unsigned hw = device_data.hw_rev;
++    simplelist_addline("Board: HW%u", hw);
++    if (hw != 1 && (rf_scan || hw != 2))
++    {
++        simplelist_setline("Unsupported board");
++        return simplelist_show_list(&info);
++    }
++
++    const unsigned gate = jz_readf(CPM_CLKGR, UART0);
++    const int power = gpio_get_level(GPIO_BT_PWR);
++    const int enable = gpio_get_level(GPIO_BT_REG_ON_HW1);
++    const unsigned rx_function = bt_get_pin_function(BT_UART_RX);
++    const unsigned tx_function = bt_get_pin_function(BT_UART_TX);
++    const unsigned clock_function = bt_get_pin_function(BT_CLOCK);
++    struct bt_probe probe;
++    struct bcsp_receiver rx;
++    memset(&probe, 0, sizeof(probe));
++    memset(&rx, 0, sizeof(rx));
++    probe.mode = mode;
++    unsigned bytes = 0, frames = 0, errors = 0;
++
++    splash(0, "Reading Bluetooth chip...");
++    bt_uart_start();
++    gpio_set_level(GPIO_BT_PWR, 1);
++    sleep(HZ / 50);
++    gpio_set_level(GPIO_BT_REG_ON_HW1, 0);
++    sleep(HZ / 50);
++    gpio_set_level(GPIO_BT_REG_ON_HW1, 1);
++    /* The stock v1.8 rfkill driver routes its 32 kHz clock to PB26. */
++    gpio_set_function(BT_CLOCK, GPIOF_DEVICE(0));
++
++    long resend = current_tick;
++    long deadline = current_tick + 3 * HZ;
++    while (probe.stage != BT_PROBE_DONE && TIME_BEFORE(current_tick, deadline))
++    {
++        if (probe.stage == BT_PROBE_CSR_RESET)
++        {
++            bt_probe_send(&probe, bt_send_frame);
++            sleep(HZ / 2);
++            memset(&rx, 0, sizeof(rx));
++            bt_probe_relink(&probe);
++            resend = current_tick;
++            deadline = current_tick + 3 * HZ;
++        }
++
++        if (!TIME_BEFORE(current_tick, resend))
++        {
++            bt_probe_send(&probe, bt_send_frame);
++            resend = current_tick + HZ / 5;
++        }
++
++        /* Limit each burst so malformed streams cannot prevent timeouts. */
++        for (unsigned i = 0; i < 64; ++i)
++        {
++            unsigned status = jz_read(UART_ULSR(BT_UART));
++            errors |= status & (BM_UART_ULSR_FIFOE | BM_UART_ULSR_BI |
++                                BM_UART_ULSR_FMER | BM_UART_ULSR_PARER |
++                                BM_UART_ULSR_OVER);
++            if (!(status & BM_UART_ULSR_DRY))
++                break;
++
++            ++bytes;
++            if (!bcsp_receive(&rx, jz_read(UART_URBR(BT_UART))))
++                continue;
++
++            ++frames;
++            enum bt_probe_stage previous = probe.stage;
++            unsigned loaded = probe.csr_loaded;
++            bt_probe_handle(&probe, rx.data, bt_send_frame);
++            if (probe.stage != previous || loaded != probe.csr_loaded)
++            {
++                resend = current_tick;
++                if (probe.stage == BT_PROBE_INQUIRY)
++                {
++                    splash(0, "Scanning Bluetooth (10s)...");
++                    deadline = current_tick + 14 * HZ;
++                }
++                else
++                {
++                    if (probe.stage == BT_PROBE_CSR_LOAD && previous != BT_PROBE_CSR_LOAD)
++                        splash(0, "Loading RF settings...");
++                    deadline = current_tick + 3 * HZ;
++                }
++                break;
++            }
++        }
++        if (probe.stage == BT_PROBE_INQUIRY || probe.stage == BT_PROBE_CSR_LOAD)
++            yield();
++        else
++            sleep(1);
++    }
++
++    long drain = current_tick + HZ / 10;
++    while (!(jz_read(UART_ULSR(BT_UART)) & BM_UART_ULSR_TEMP) &&
++           TIME_BEFORE(current_tick, drain))
++        yield();
++    jz_write(UART_UFCR(BT_UART), 0);
++    gpio_set_function(BT_UART_RX, rx_function);
++    gpio_set_function(BT_UART_TX, tx_function);
++    gpio_set_function(BT_CLOCK, clock_function);
++    gpio_set_level(GPIO_BT_REG_ON_HW1, enable);
++    gpio_set_level(GPIO_BT_PWR, power);
++    jz_writef(CPM_CLKGR, UART0(gate));
++
++    static const char *const stage_result[] = {
++        "No SYNC reply", "No CONF reply", "No HCI reply", "Scan timed out",
++        "PSRAM load timed out", "Reset timed out", "HCI reply received"
++    };
++    const char *summary = stage_result[probe.stage];
++    if (probe.inquiry_complete && !probe.inquiry_status)
++        summary = "Scan complete";
++    else if (probe.inquiry_status)
++        summary = probe.inquiry_complete ? "Scan failed" : "Scan command failed";
++    if (rf_scan && probe.csr_status)
++        summary = "PSRAM key rejected";
++    else if (rf_scan && !probe.csr_match && probe.stage == BT_PROBE_DONE &&
++             !probe.version.status)
++        summary = "Unsupported controller";
++    simplelist_setline(summary);
++    if (rf_scan && probe.csr_match)
++    {
++        simplelist_addline("PSRAM: %u/%u", probe.csr_loaded, (unsigned)CSR_KEY_COUNT);
++        if (probe.csr_loaded < CSR_KEY_COUNT)
++        {
++            unsigned key = csr_keys[probe.csr_loaded].id;
++            if (probe.csr_status)
++                simplelist_addline("Key %04X status %04X", key, probe.csr_status);
++            else
++                simplelist_addline("No reply for key %04X", key);
++        }
++        else
++            simplelist_addline("After reset: %s", probe.csr_hci_ok ? "HCI OK" : "No HCI OK");
++    }
++    if (scan && (probe.stage == BT_PROBE_INQUIRY || probe.inquiry_status_received ||
++                 probe.inquiry_complete))
++    {
++        simplelist_addline("Devices: %u%s", probe.result_count, probe.results_full ? "+" : "");
++        if (probe.inquiry_complete || probe.inquiry_status_received)
++            simplelist_addline("Scan status: %02X", probe.inquiry_status);
++        else
++            simplelist_setline("No scan status");
++        for (unsigned i = 0; i < probe.result_count; ++i)
++        {
++            const uint8_t *a = probe.results[i];
++            simplelist_addline("%02X:%02X:%02X:%02X:%02X:%02X",
++                               a[5], a[4], a[3], a[2], a[1], a[0]);
++        }
++    }
++    simplelist_addline("RX bytes: %u, frames: %u", bytes, frames);
++    simplelist_addline("UART errors: %02X", errors);
++    if (probe.stage == BT_PROBE_DONE && (!scan || probe.version.status))
++    {
++        simplelist_addline("HCI status: %02X", probe.version.status);
++        if (!probe.version.status)
++        {
++            simplelist_addline("Manufacturer: %04X", probe.version.manufacturer);
++            simplelist_addline("HCI: %02X, rev: %04X", probe.version.hci,
++                               probe.version.revision);
++            simplelist_addline("LMP: %02X, sub: %04X", probe.version.lmp,
++                               probe.version.subversion);
++        }
++    }
++    return simplelist_show_list(&info);
++}
++
++static bool dbg_erosq_bt_probe(void)
++{
++    return erosq_bt_diagnostic(BT_MODE_VERSION);
++}
++
++static bool dbg_erosq_bt_scan(void)
++{
++    return erosq_bt_diagnostic(BT_MODE_SCAN);
++}
++
++static bool dbg_erosq_bt_rf_scan(void)
++{
++    return erosq_bt_diagnostic(BT_MODE_RF_SCAN);
++}
+--- /dev/null
++++ b/apps/erosq-bt-probe.h
+@@ -0,0 +1,370 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include <stdint.h>
++#include <stdbool.h>
++#include <string.h>
++#include "erosq-bt-csr.h"
++
++#define BCSP_DELIMITER 0xc0
++#define BCSP_ESCAPE 0xdb
++#define BCSP_CRC 0x40
++#define BCSP_RELIABLE 0x80
++#define BCSP_LINK 1
++#define BCSP_HCI 5
++
++static const uint8_t bcsp_sync[] = { 0xda, 0xdc, 0xed, 0xed };
++static const uint8_t bcsp_sync_response[] = { 0xac, 0xaf, 0xef, 0xee };
++static const uint8_t bcsp_config[] = { 0xad, 0xef, 0xac, 0xed };
++static const uint8_t bcsp_config_response[] = { 0xde, 0xad, 0xd0, 0xd0 };
++static const uint8_t bt_read_version[] = { 0x01, 0x10, 0x00 };
++/* General inquiry, 8 slots of 1.28 seconds, no controller result limit. */
++static const uint8_t bt_inquiry[] = { 0x01, 0x04, 0x05, 0x33, 0x8b, 0x9e, 0x08, 0x00 };
++
++#define BT_MAX_RESULTS 12
++#define BT_ADDR_SIZE 6
++
++struct bcsp_receiver
++{
++    /* Four header bytes, an HCI event of up to 257 bytes, two CRC bytes. */
++    uint8_t data[4 + 257 + 2];
++    unsigned size;
++    bool started;
++    bool escaped;
++};
++
++struct bt_version
++{
++    unsigned status;
++    unsigned hci;
++    unsigned revision;
++    unsigned lmp;
++    unsigned manufacturer;
++    unsigned subversion;
++};
++
++enum bt_probe_mode
++{
++    BT_MODE_VERSION,
++    BT_MODE_SCAN,
++    BT_MODE_RF_SCAN,
++};
++
++enum bt_probe_stage
++{
++    BT_PROBE_SYNC,
++    BT_PROBE_CONFIG,
++    BT_PROBE_VERSION,
++    BT_PROBE_INQUIRY,
++    BT_PROBE_CSR_LOAD,
++    BT_PROBE_CSR_RESET,
++    BT_PROBE_DONE,
++};
++
++struct bt_probe
++{
++    enum bt_probe_stage stage;
++    unsigned rx_sequence;
++    bool command_acked;
++    enum bt_probe_mode mode;
++    unsigned tx_sequence;
++    unsigned csr_loaded;
++    unsigned csr_status;
++    bool csr_match;
++    bool csr_restarted;
++    bool csr_hci_ok;
++    bool inquiry_status_received;
++    bool inquiry_complete;
++    unsigned inquiry_status;
++    unsigned result_count;
++    bool results_full;
++    uint8_t results[BT_MAX_RESULTS][BT_ADDR_SIZE];
++    struct bt_version version;
++};
++
++typedef void (*bcsp_sender)(unsigned flags, unsigned channel,
++                            const uint8_t *payload, unsigned length);
++
++static uint16_t bcsp_crc(const uint8_t *data, unsigned length)
++{
++    uint16_t crc = 0xffff;
++    for (unsigned i = 0; i < length; ++i)
++    {
++        crc ^= data[i];
++        for (unsigned bit = 0; bit < 8; ++bit)
++            crc = (crc >> 1) ^ ((crc & 1) ? 0x8408 : 0);
++    }
++
++    uint16_t reversed = 0;
++    for (unsigned bit = 0; bit < 16; ++bit)
++    {
++        reversed = (reversed << 1) | (crc & 1);
++        crc >>= 1;
++    }
++    return reversed;
++}
++
++static unsigned bcsp_receive(struct bcsp_receiver *rx, uint8_t byte)
++{
++    if (byte == BCSP_DELIMITER)
++    {
++        unsigned size = rx->started && !rx->escaped ? rx->size : 0;
++        rx->size = 0;
++        rx->started = true;
++        rx->escaped = false;
++        if (size < 4)
++            return 0;
++
++        const uint8_t *data = rx->data;
++        unsigned length = (data[1] >> 4) | ((unsigned)data[2] << 4);
++        bool has_crc = data[0] & BCSP_CRC;
++        if ((uint8_t)(data[0] + data[1] + data[2] + data[3]) != 0xff ||
++            size != 4 + length + (has_crc ? 2u : 0u))
++            return 0;
++
++        if (has_crc)
++        {
++            unsigned expected = ((unsigned)data[size - 2] << 8) | data[size - 1];
++            if (bcsp_crc(data, size - 2) != expected)
++                return 0;
++        }
++        return size;
++    }
++
++    if (!rx->started)
++        return 0;
++
++    if (rx->escaped)
++    {
++        rx->escaped = false;
++        if (byte == 0xdc)
++            byte = BCSP_DELIMITER;
++        else if (byte == 0xdd)
++            byte = BCSP_ESCAPE;
++        else
++        {
++            rx->started = false;
++            return 0;
++        }
++    }
++    else if (byte == BCSP_ESCAPE)
++    {
++        rx->escaped = true;
++        return 0;
++    }
++
++    if (rx->size < sizeof(rx->data))
++        rx->data[rx->size++] = byte;
++    else
++        rx->started = false;
++    return 0;
++}
++
++static void bcsp_make_header(uint8_t *header, unsigned flags, unsigned channel,
++                             unsigned length)
++{
++    header[0] = flags;
++    header[1] = (length << 4) | channel;
++    header[2] = length >> 4;
++    header[3] = ~(header[0] + header[1] + header[2]);
++}
++
++static unsigned bt_get_le16(const uint8_t *data)
++{
++    return data[0] | ((unsigned)data[1] << 8);
++}
++
++static bool bt_get_version(struct bt_version *version, const uint8_t *data,
++                           unsigned length)
++{
++    if (length < 6 || data[0] != 0x0e || data[1] != length - 2 ||
++        bt_get_le16(data + 3) != 0x1001)
++        return false;
++
++    version->status = data[5];
++    if (version->status)
++        return true;
++    if (length != 14)
++        return false;
++
++    version->hci = data[6];
++    version->revision = bt_get_le16(data + 7);
++    version->lmp = data[9];
++    version->manufacturer = bt_get_le16(data + 10);
++    version->subversion = bt_get_le16(data + 12);
++    return true;
++}
++
++static void bt_add_result(struct bt_probe *probe, const uint8_t *address)
++{
++    for (unsigned i = 0; i < probe->result_count; ++i)
++        if (!memcmp(probe->results[i], address, BT_ADDR_SIZE))
++            return;
++
++    if (probe->result_count == BT_MAX_RESULTS)
++        probe->results_full = true;
++    else
++        memcpy(probe->results[probe->result_count++], address, BT_ADDR_SIZE);
++}
++
++static void bt_inquiry_event(struct bt_probe *probe, const uint8_t *data,
++                             unsigned length)
++{
++    if (length < 3 || data[1] != length - 2)
++        return;
++
++    if (data[0] == 0x0f && length == 6 && bt_get_le16(data + 4) == 0x0401)
++    {
++        probe->inquiry_status_received = true;
++        probe->inquiry_status = data[2];
++        if (probe->inquiry_status)
++            probe->stage = BT_PROBE_DONE;
++    }
++    else if (data[0] == 0x01 && length == 3)
++    {
++        probe->inquiry_complete = true;
++        probe->inquiry_status = data[2];
++        probe->stage = BT_PROBE_DONE;
++    }
++    else if (data[0] == 0x02 && length == 3 + 14u * data[2])
++    {
++        for (unsigned i = 0; i < data[2]; ++i)
++            bt_add_result(probe, data + 3 + 14u * i);
++    }
++}
++
++static void bt_csr_response(struct bt_probe *probe, const uint8_t *data,
++                            unsigned length)
++{
++    if (length < 13 || data[0] != 0xff || data[1] != length - 2 ||
++        data[2] != 0xc2 || bt_get_le16(data + 7) != probe->csr_loaded ||
++        bt_get_le16(data + 9) != CSR_VARID_PS)
++        return;
++
++    probe->csr_status = bt_get_le16(data + 11);
++    if (probe->csr_status)
++    {
++        probe->stage = BT_PROBE_DONE;
++        return;
++    }
++
++    ++probe->csr_loaded;
++    probe->tx_sequence = (probe->tx_sequence + 1) & 7;
++    probe->command_acked = false;
++    if (probe->csr_loaded == CSR_KEY_COUNT)
++        probe->stage = BT_PROBE_CSR_RESET;
++}
++
++static void bt_probe_relink(struct bt_probe *probe)
++{
++    probe->stage = BT_PROBE_SYNC;
++    probe->rx_sequence = 0;
++    probe->tx_sequence = 0;
++    probe->command_acked = false;
++    probe->csr_restarted = true;
++}
++
++static void bt_probe_send(struct bt_probe *probe, bcsp_sender send)
++{
++    unsigned flags = BCSP_RELIABLE | (probe->rx_sequence << 3) | probe->tx_sequence;
++    switch (probe->stage)
++    {
++        case BT_PROBE_SYNC:
++            send(0, BCSP_LINK, bcsp_sync, sizeof(bcsp_sync));
++            break;
++        case BT_PROBE_CONFIG:
++            send(0, BCSP_LINK, bcsp_config, sizeof(bcsp_config));
++            break;
++        case BT_PROBE_VERSION:
++            if (!probe->command_acked)
++                send(flags, BCSP_HCI,
++                     bt_read_version, sizeof(bt_read_version));
++            break;
++        case BT_PROBE_INQUIRY:
++            if (!probe->command_acked && !probe->inquiry_status_received)
++                send(flags, BCSP_HCI,
++                     bt_inquiry, sizeof(bt_inquiry));
++            break;
++        case BT_PROBE_CSR_LOAD:
++        case BT_PROBE_CSR_RESET:
++        {
++            if (probe->command_acked)
++                break;
++
++            const struct csr_key *key = probe->stage == BT_PROBE_CSR_LOAD ?
++                &csr_keys[probe->csr_loaded] : NULL;
++            uint8_t command[CSR_COMMAND_MAX];
++            unsigned length = csr_make_command(command, probe->csr_loaded, key);
++            send(flags | BCSP_CRC, BCSP_HCI, command, length);
++            break;
++        }
++        case BT_PROBE_DONE:
++            break;
++    }
++}
++
++static void bt_probe_handle(struct bt_probe *probe, const uint8_t *frame,
++                            bcsp_sender send)
++{
++    unsigned flags = frame[0];
++    unsigned channel = frame[1] & 0x0f;
++    unsigned length = (frame[1] >> 4) | ((unsigned)frame[2] << 4);
++    const uint8_t *payload = frame + 4;
++
++    if (channel == BCSP_LINK && length == 4)
++    {
++        if (!memcmp(payload, bcsp_sync, 4))
++            send(0, BCSP_LINK, bcsp_sync_response, sizeof(bcsp_sync_response));
++        else if (probe->stage == BT_PROBE_SYNC && !memcmp(payload, bcsp_sync_response, 4))
++            probe->stage = BT_PROBE_CONFIG;
++        else if (probe->stage >= BT_PROBE_CONFIG && !memcmp(payload, bcsp_config, 4))
++            send(0, BCSP_LINK, bcsp_config_response, sizeof(bcsp_config_response));
++        else if (probe->stage == BT_PROBE_CONFIG && !memcmp(payload, bcsp_config_response, 4))
++            probe->stage = BT_PROBE_VERSION;
++        return;
++    }
++
++    if (probe->stage != BT_PROBE_VERSION && probe->stage != BT_PROBE_INQUIRY &&
++        probe->stage != BT_PROBE_CSR_LOAD)
++        return;
++
++    unsigned command_ack = (probe->tx_sequence + 1) & 7;
++    if (((flags >> 3) & 7) == command_ack)
++        probe->command_acked = true;
++
++    if (flags & BCSP_RELIABLE)
++    {
++        bool in_order = (flags & 7) == probe->rx_sequence;
++        if (in_order)
++            probe->rx_sequence = (probe->rx_sequence + 1) & 7;
++        send(probe->rx_sequence << 3, 0, NULL, 0);
++        if (!in_order || channel != BCSP_HCI)
++            return;
++
++        if (probe->stage == BT_PROBE_CSR_LOAD)
++            bt_csr_response(probe, payload, length);
++        else if (probe->stage == BT_PROBE_INQUIRY)
++            bt_inquiry_event(probe, payload, length);
++        else if (bt_get_version(&probe->version, payload, length))
++        {
++            if (probe->mode == BT_MODE_VERSION || probe->version.status)
++            {
++                probe->stage = BT_PROBE_DONE;
++                return;
++            }
++
++            probe->tx_sequence = (probe->tx_sequence + 1) & 7;
++            probe->command_acked = false;
++            if (probe->mode == BT_MODE_RF_SCAN && !probe->csr_restarted)
++            {
++                probe->csr_match = probe->version.manufacturer == 0x000a &&
++                    probe->version.revision == 0x2031 &&
++                    probe->version.subversion == 0x2031;
++                probe->stage = probe->csr_match ? BT_PROBE_CSR_LOAD : BT_PROBE_DONE;
++            }
++            else
++            {
++                probe->csr_hci_ok = probe->csr_restarted;
++                probe->stage = BT_PROBE_INQUIRY;
++            }
++        }
++    }
++}
+--- /dev/null
++++ b/apps/erosq-bt-csr.h
+@@ -0,0 +1,37 @@
++/* SPDX-License-Identifier: GPL-2.0-or-later */
++#include "erosq-bt-csr-data.h"
++
++#define CSR_VARID_PS 0x7003
++#define CSR_VARID_WARM_RESET 0x4002
++#define CSR_STORE_PSRAM 0x0008
++#define CSR_COMMAND_MAX (20 + CSR_MAX_KEY_WORDS * 2)
++
++static void csr_put_word(uint8_t *bytes, unsigned word)
++{
++    bytes[0] = word;
++    bytes[1] = word >> 8;
++}
++
++static unsigned csr_make_command(uint8_t *command, unsigned sequence,
++                                 const struct csr_key *key)
++{
++    const unsigned words = key ? 8 + key->count : 9;
++    const unsigned length = 4 + words * 2;
++    memset(command, 0, length);
++    command[1] = 0xfc;
++    command[2] = length - 3;
++    command[3] = 0xc2;
++    csr_put_word(command + 4, 2); /* BCCMD SETREQ */
++    csr_put_word(command + 6, words);
++    csr_put_word(command + 8, sequence);
++    csr_put_word(command + 10, key ? CSR_VARID_PS : CSR_VARID_WARM_RESET);
++    if (key)
++    {
++        csr_put_word(command + 14, key->id);
++        csr_put_word(command + 16, key->count);
++        csr_put_word(command + 18, CSR_STORE_PSRAM);
++        for (unsigned i = 0; i < key->count; ++i)
++            csr_put_word(command + 20 + i * 2, key->words[i]);
++    }
++    return length;
++}
+--- /dev/null
++++ b/apps/erosq-bt-csr-data.h
+@@ -0,0 +1,128 @@
++/* Selected PS keys from EROS Q v1.8 /etc/csr8811.psr.
++ * Apply to PSRAM only. Keep the controller identity, UART and PCM defaults.
++ */
++#define CSR_MAX_KEY_WORDS 55
++
++static const struct csr_key
++{
++    uint16_t id;
++    uint8_t count;
++    uint16_t words[CSR_MAX_KEY_WORDS];
++} csr_keys[] = {
++    { 0x212c, 23, {
++        0x0002, 0x7249, 0x0f1b, 0x0f16, 0x01a0, 0x0f26, 0x0210, 0x1222,
++        0x0218, 0xff2b, 0xff0e, 0x7200, 0x4f18, 0xfa0b, 0x0014, 0x0327,
++        0x0218, 0xff2b, 0xff0e, 0x5000, 0x7718, 0x00e2, 0xe14a,
++    } },
++    { 0x212d, 50, {
++        0x0003, 0x1dcf, 0x0017, 0xe334, 0x0184, 0x0820, 0x0014, 0x0018,
++        0xff2b, 0xff0e, 0x6a00, 0xb818, 0x009e, 0x0017, 0x01a0, 0xe119,
++        0x1000, 0x2516, 0xfe27, 0x1000, 0x2416, 0xff27, 0x0117, 0x0213,
++        0xff0e, 0xfe9f, 0x0017, 0x1f84, 0x08f4, 0x1c84, 0x0d28, 0xe900,
++        0x3215, 0x0800, 0x00c4, 0x08f0, 0x0114, 0x0018, 0xff2b, 0xff0e,
++        0x6a00, 0xb818, 0x009e, 0x0318, 0xff2b, 0xff0e, 0x1e00, 0xdc18,
++        0x00e2, 0x0a52,
++    } },
++    { 0x212e, 16, {
++        0x0002, 0xe5a8, 0x04f0, 0xe900, 0x3c99, 0x04f4, 0x059b, 0x02f0,
++        0xf80f, 0x0218, 0xff2b, 0xff0e, 0xe600, 0xae18, 0x00e2, 0x72ae,
++    } },
++    { 0x212f, 9, {
++        0x0002, 0x52f1, 0x0218, 0xff2b, 0xff0e, 0x5300, 0xfb18, 0x00e2,
++        0x7b7d,
++    } },
++    { 0x2130, 54, {
++        0x0002, 0x6c21, 0x071b, 0x7f16, 0x0184, 0x0cf0, 0x0127, 0x7012,
++        0x0023, 0x6f12, 0xe315, 0x0218, 0xff2b, 0xff0e, 0x6d00, 0xda18,
++        0x009e, 0x0717, 0x7134, 0x0127, 0x071b, 0x0100, 0x8116, 0x0100,
++        0x8012, 0x0327, 0x0223, 0x7012, 0x0023, 0x6f12, 0x0417, 0x0018,
++        0xff2b, 0xff0e, 0x6200, 0x3a18, 0x009e, 0xe199, 0x09f0, 0x0018,
++        0xff2b, 0xff0e, 0x5e00, 0x0418, 0x009e, 0x0314, 0xf40f, 0x0218,
++        0xff2b, 0xff0e, 0x6d00, 0x9318, 0x00e2, 0xc508,
++    } },
++    { 0x2131, 33, {
++        0x0000, 0xe74b, 0x081b, 0x5612, 0x0009, 0x08a4, 0xf821, 0x091b,
++        0x2912, 0x0009, 0x0da4, 0xe015, 0x01c4, 0x0027, 0x0a17, 0xf811,
++        0x0118, 0xff2b, 0xff0e, 0x4600, 0x6118, 0x009e, 0x0114, 0x0527,
++        0x091b, 0x2912, 0x0018, 0xff2b, 0xff0e, 0xe700, 0x4f18, 0x00e2,
++        0x9ebb,
++    } },
++    { 0x2132, 29, {
++        0x0002, 0xe405, 0x09f4, 0xe419, 0x0638, 0xfa39, 0x00b2, 0x0022,
++        0xf911, 0x0130, 0xf921, 0xf811, 0x0130, 0xf821, 0x0780, 0x062c,
++        0xfa15, 0x0134, 0xfa25, 0x0018, 0xf829, 0xf911, 0x0218, 0xff2b,
++        0xff0e, 0xe400, 0x1818, 0x00e2, 0x73ea,
++    } },
++    { 0x2133, 10, {
++        0x0004, 0x7005, 0x0018, 0xff2b, 0xff0e, 0x7e00, 0xbb18, 0x009e,
++        0xf90f, 0x7ca0,
++    } },
++    { 0x2134, 25, {
++        0x0001, 0xd3d8, 0xe600, 0x4511, 0x0223, 0xe311, 0x0118, 0xff2b,
++        0xff0e, 0x3300, 0x4518, 0x009e, 0xe700, 0x7e99, 0x04f4, 0x0213,
++        0xe600, 0x4521, 0x0118, 0xff2b, 0xff0e, 0xd400, 0xdc18, 0x00e2,
++        0x798f,
++    } },
++    { 0x2135, 15, {
++        0x0002, 0x911f, 0xe500, 0xcc19, 0x002b, 0xff14, 0x4d26, 0x0017,
++        0x0218, 0xff2b, 0xff0e, 0x9100, 0x2218, 0x00e2, 0xdac0,
++    } },
++    { 0x2136, 15, {
++        0x0002, 0x8fde, 0xe500, 0xcc15, 0x0027, 0xff14, 0x001b, 0x4c26,
++        0x0218, 0xff2b, 0xff0e, 0x9000, 0xe118, 0x00e2, 0x1f06,
++    } },
++    { 0x2137, 55, {
++        0x0002, 0xb3fb, 0xea00, 0xde19, 0x27e0, 0x0317, 0x01a0, 0x07b7,
++        0x02a0, 0x08b7, 0x08a0, 0x0112, 0xff00, 0x00c0, 0xe181, 0x1bf0,
++        0x002b, 0x0016, 0x0318, 0xff2b, 0xff0e, 0x8100, 0x5918, 0x009e,
++        0x0017, 0x0318, 0xff2b, 0xff0e, 0x8100, 0x9b18, 0x009e, 0x001b,
++        0x0016, 0x0318, 0xff2b, 0xff0e, 0x8100, 0x3f18, 0x009e, 0xea00,
++        0xde19, 0x02e0, 0x071a, 0x0088, 0xd9f0, 0x0817, 0x0027, 0x0014,
++        0x0218, 0xff2b, 0xff0e, 0xb400, 0xfe18, 0x00e2, 0x365f,
++    } },
++    { 0x2184, 2, {
++        0x2ca0, 0x4836,
++    } },
++    { 0x21fc, 8, {
++        0xfe0b, 0xe700, 0x0519, 0x011a, 0x0014, 0x3526, 0xfe0f, 0xff6b,
++    } },
++    { 0x257a, 2, {
++        0x770c, 0x0003,
++    } },
++    { 0x01fe, 1, {
++        0x6590,
++    } },
++    { 0x0021, 1, {
++        0x0014,
++    } },
++    { 0x0229, 1, {
++        0x0003,
++    } },
++    { 0x03c3, 1, {
++        0x0001,
++    } },
++    { 0x2578, 1, {
++        0x000f,
++    } },
++    { 0x216d, 1, {
++        0x0007,
++    } },
++    { 0x2175, 5, {
++        0x0000, 0xffff, 0xffff, 0xeeee, 0xeeee,
++    } },
++    { 0x01f6, 1, {
++        0x002a,
++    } },
++    { 0x241a, 40, {
++        0x2718, 0x0050, 0x2c28, 0x0050, 0xec00, 0x2918, 0x0040, 0x2e28,
++        0x0040, 0xf000, 0x2818, 0x0030, 0x2c28, 0x0030, 0xf400, 0x2818,
++        0x0020, 0x2c28, 0x0020, 0xf800, 0x2918, 0x0010, 0x2d28, 0x0010,
++        0xfc00, 0x2d1a, 0x0000, 0x302a, 0x0000, 0x0000, 0x365c, 0x0000,
++        0x386c, 0x0000, 0x0400, 0x3fff, 0x0000, 0x3fff, 0x0000, 0x0800,
++    } },
++    { 0x0246, 1, {
++        0x0002,
++    } },
++};
++
++#define CSR_KEY_COUNT (sizeof(csr_keys) / sizeof(csr_keys[0]))

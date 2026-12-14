@@ -1,0 +1,10 @@
+name=Music Box
+author=Tizian Zeltner
+description=A tiny music box for your Playdate.
+bundleID=com.tizianzeltner.musicbox
+version=1.1.4
+imagePath=res/metaimages/
+launchSoundPath=res/sounds/windup
+buildNumber=10
+pdxversion=20100
+buildtime=759688123

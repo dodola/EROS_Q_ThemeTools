@@ -1,0 +1,20 @@
+-- Don't change this file!
+-- It is automatically generated of button.h $Revision$
+rb.buttons = {
+	BUTTON_VOL_DOWN = 128,
+	BUTTON_SCROLL_BACK = 256,
+	BUTTON_POWER = 1,
+	BUTTON_NEXT = 16,
+	BUTTON_PREV = 32,
+	BUTTON_LEFT = 32,
+	BUTTON_RIGHT = 16,
+	BUTTON_MAIN = 1023,
+	BUTTON_BACK = 4,
+	BUTTON_PLAY = 8,
+	BUTTON_SCROLL_FWD = 512,
+	BUTTON_MENU = 2,
+	BUTTON_VOL_UP = 64,
+	BUTTON_REL = 33554432,
+	BUTTON_REPEAT = 67108864,
+	BUTTON_TOUCHSCREEN = 134217728,
+}

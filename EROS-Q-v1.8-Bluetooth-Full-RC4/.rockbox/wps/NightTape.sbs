@@ -1,0 +1,13 @@
+%X(menu.bmp)
+%Fl(2,NightTape-Data14.fnt)
+%V(38,5,153,20,1)%Vf(F3EDE5)
+%s%?Lt<%Lt|Rockbox>
+%V(180,9,38,14,2)%Vf(F4A9A2)
+%ac%?mh<LOCK|>
+%V(220,9,40,14,2)%Vf(AFADBB)
+%ac%?cc<%cH:%cM|>
+%V(260,9,30,14,2)%Vf(FFC48B)
+%ar%bl%%
+%V(294,14,11,4,2)%Vf(FFC48B)
+%bl(0,0,11,4,noborder)
+%Vi(-,13,39,294,190,1)

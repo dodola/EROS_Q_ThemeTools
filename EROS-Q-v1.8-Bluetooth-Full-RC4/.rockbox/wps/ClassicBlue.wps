@@ -1,0 +1,35 @@
+%wd
+%X(playback.bmp)
+%xl(F,record.bmp,0,0)
+%?C<%Vd(cover)|%Vd(record)>
+%Fl(2,ClassicBlue-Data14.fnt)
+%xl(T,transport.bmp,0,0,5)
+%V(15,8,38,14,2)%Vf(172735)
+%?cc<%cH:%cM|>
+%V(59,8,30,14,2)%Vf(80382B)
+%?mh<LOCK|>
+%V(89,4,142,22,1)%Vf(172735)
+%ac%Sx(Now Playing)
+%V(238,10,12,10,2)%Vf(1959AD)
+%?mp<|%xd(Ta)|%xd(Tb)|%xd(Tc)|%xd(Td)|%xd(Te)>
+%V(254,8,28,14,2)%Vf(172735)
+%ar%bl%%
+%V(288,12,17,7,2)%Vf(327841)
+%bl(0,0,17,7,noborder)
+%Vl(cover,18,58,112,112,-)
+%Cl(0,0,112,112,c,c)
+%Cd
+%Vl(record,18,58,112,112,-)
+%xd(F)
+%V(148,58,156,22,1)%Vf(172735)
+%s%?it<%it|%fn>
+%V(148,86,156,22,1)%Vf(506475)
+%s%?ia<%ia|%?iA<%iA|>>
+%V(148,111,156,22,1)%Vf(506475)
+%s%?id<%id|>
+%V(148,153,156,14,2)%Vf(1959AD)
+%al%pp / %pe%ar%?ps<SHUF|>%?mm<|  RPT|  ONE|  RPT|  A/B>
+%V(17,191,286,7,2)%Vf(1959AD)
+%pb(0,0,286,7,noborder)
+%V(17,206,286,14,2)%Vf(172735)
+%al%pc%ar%?mv(1.6)<VOL %pv dB|-%pr>

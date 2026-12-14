@@ -1,0 +1,13 @@
+kernel={
+        name=kernel
+        file_path=autoupdate/uimage.bin
+        md5=e1fef8029875814275d7ca9499cdd85b
+}
+
+rootfs={
+        name=rootfs
+        full_upgrade=yes
+        file_path=autoupdate/system.ubi
+        md5=b7b3cc91fb0668e87c087e909082eef5
+}
+

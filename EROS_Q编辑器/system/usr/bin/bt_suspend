@@ -1,0 +1,19 @@
+#!/bin/sh
+
+########################################################
+# kill bluetooth procs & power off bluetooth module
+########################################################
+bt-adapter --set "Powered" "Off"
+
+hciconfig hci0 down
+
+killall bt-monitor > /dev/null
+killall bt-media > /dev/null
+killall bt-agent > /dev/null
+killall bluetoothd > /dev/null
+killall hciattach > /dev/null
+
+rm /var/run/messagebus.pid -rf
+killall dbus-daemon > /dev/null
+
+sleep 1
